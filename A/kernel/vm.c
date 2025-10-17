@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "stat.h"
 
 /*
  * the kernel's page table.
@@ -194,6 +197,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
+  struct proc *p = myproc();
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
@@ -206,6 +210,10 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     if(do_free){
       uint64 pa = PTE2PA(*pte);
       kfree((void*)pa);
+      // Remove from resident set if this is a user process
+      if(p && p->pagetable == pagetable) {
+        remove_resident_page(p, a);
+      }
     }
     *pte = 0;
   }
@@ -352,7 +360,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
   
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 0, 0)) == 0) {
         return -1;
       }
     }
@@ -386,7 +394,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 0, 0)) == 0) {
         return -1;
       }
     }
@@ -415,8 +423,11 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
+    if(pa0 == 0) {
+      if((pa0 = vmfault(pagetable, va0, 0, 0)) == 0) {
+        return -1;
+      }
+    }
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
@@ -446,30 +457,264 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 }
 
 // allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
+// that was lazily allocated in sys_sbrk() or demand-loaded from exec.
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
+// kill_on_invalid: if 1, kill process on invalid access; if 0, just return 0
 uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+vmfault(pagetable_t pagetable, uint64 va, int write_access, int kill_on_invalid)
 {
   uint64 mem;
   struct proc *p = myproc();
-
-  if (va >= p->sz)
-    return 0;
-  va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+  uint64 va_page = PGROUNDDOWN(va);
+  int i, perm;
+  int in_swap = 0;
+  
+  // Check if address is valid (not in kernel space, not beyond MAXVA)
+  if(va_page >= MAXVA) {
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=invalid\n",
+           p->pid, va_page, write_access ? "write" : "read");
+    if(kill_on_invalid) {
+      printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n",
+             p->pid, va_page, write_access ? "write" : "read");
+      setkilled(p);
+    }
     return 0;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
+  
+  // Check if already mapped
+  if(ismapped(pagetable, va_page)) {
     return 0;
   }
-  return mem;
+  
+  // Check if page is in swap
+  for(i = 0; i < MAXSWAP; i++) {
+    if(p->swap_slots[i].used && p->swap_slots[i].va == va_page) {
+      in_swap = 1;
+      break;
+    }
+  }
+  
+  if(in_swap) {
+    // Page is in swap - load it back
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=swap\n",
+           p->pid, va_page, write_access ? "write" : "read");
+    
+    mem = (uint64) kalloc_with_replacement();
+    if(mem == 0) {
+      if(kill_on_invalid) {
+        printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", 
+               p->pid, va_page, write_access ? "write" : "read");
+        setkilled(p);
+      }
+      return 0;
+    }
+    
+    // Load from swap
+    if(swap_in_page(p, va_page, mem) < 0) {
+      kfree((void *)mem);
+      if(kill_on_invalid) {
+        printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n",
+               p->pid, va_page, write_access ? "write" : "read");
+        setkilled(p);
+      }
+      return 0;
+    }
+    
+    // Map with appropriate permissions (assume RW for now)
+    if(mappages(pagetable, va_page, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+      kfree((void *)mem);
+      return 0;
+    }
+    
+    // Track in resident set
+    if(add_resident_page(p, va_page, p->page_sequence) < 0) {
+      // Failed to add to resident set - process is being killed
+      kfree((void *)mem);
+      return 0;
+    }
+    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n",
+           p->pid, va_page, p->page_sequence);
+    p->page_sequence++;
+    
+    return mem;
+  }
+  
+  // Check if address is in text/data segment
+  for(i = 0; i < p->num_segments; i++) {
+    uint64 seg_start = p->segments[i].vaddr;
+    uint64 seg_end = seg_start + p->segments[i].memsz;
+    
+    if(va_page >= seg_start && va_page < seg_end) {
+      // This is a text/data segment page - load from executable
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=exec\n", 
+             p->pid, va_page, write_access ? "write" : "read");
+      
+      mem = (uint64) kalloc_with_replacement();
+      if(mem == 0) {
+        if(kill_on_invalid) {
+          printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", 
+                 p->pid, va_page, write_access ? "write" : "read");
+          setkilled(p);
+        }
+        return 0;
+      }
+      memset((void *)mem, 0, PGSIZE);
+      
+      // Calculate how much to load from file
+      uint64 offset_in_seg = va_page - seg_start;
+      uint64 file_offset = p->segments[i].offset + offset_in_seg;
+      uint64 to_read = PGSIZE;
+      
+      // Don't read past the file size
+      if(offset_in_seg < p->segments[i].filesz) {
+        if(offset_in_seg + PGSIZE > p->segments[i].filesz) {
+          to_read = p->segments[i].filesz - offset_in_seg;
+        }
+        
+        // Load from executable file
+        ilock(p->exec_inode);
+        if(readi(p->exec_inode, 0, mem, file_offset, to_read) != to_read) {
+          iunlock(p->exec_inode);
+          kfree((void *)mem);
+          if(kill_on_invalid) {
+            printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", 
+                   p->pid, va_page, write_access ? "write" : "read");
+            setkilled(p);
+          }
+          return 0;
+        }
+        iunlock(p->exec_inode);
+        
+        printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va_page);
+      }
+      
+      // Set permissions based on segment flags
+      perm = PTE_U;
+      if(p->segments[i].flags & ELF_PROG_FLAG_READ)
+        perm |= PTE_R;
+      if(p->segments[i].flags & ELF_PROG_FLAG_WRITE)
+        perm |= PTE_W;
+      if(p->segments[i].flags & ELF_PROG_FLAG_EXEC)
+        perm |= PTE_X;
+      
+      if(mappages(pagetable, va_page, PGSIZE, mem, perm) != 0) {
+        kfree((void *)mem);
+        return 0;
+      }
+      
+      // Track in resident set
+      if(add_resident_page(p, va_page, p->page_sequence) < 0) {
+        // Failed to add to resident set - process is being killed
+        kfree((void *)mem);
+        return 0;
+      }
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", 
+             p->pid, va_page, p->page_sequence);
+      p->page_sequence++;
+      
+      return mem;
+    }
+  }
+  
+  // Check if address is in heap (between heap_start and stack_bottom, or beyond stack if sz grew)
+  // After sbrk, heap can extend beyond the original stack_bottom
+  if(va_page >= p->heap_start && va_page < p->sz) {
+    // Skip if this is in the stack region
+    uint64 stack_top = p->stack_bottom + USERSTACK * PGSIZE;
+    if(va_page >= p->stack_bottom && va_page < stack_top) {
+      // This is in the stack region, not heap - will be handled below
+    } else {
+      // This is a heap page - allocate zero-filled
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=heap\n",
+             p->pid, va_page, write_access ? "write" : "read");
+      
+      mem = (uint64) kalloc_with_replacement();
+      if(mem == 0) {
+        if(kill_on_invalid) {
+          printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", 
+                 p->pid, va_page, write_access ? "write" : "read");
+          setkilled(p);
+        }
+        return 0;
+      }
+      memset((void *)mem, 0, PGSIZE);
+      
+      printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va_page);
+      
+      if(mappages(pagetable, va_page, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+        kfree((void *)mem);
+        return 0;
+      }
+      
+      // Track in resident set
+      if(add_resident_page(p, va_page, p->page_sequence) < 0) {
+        // Failed to add to resident set - process is being killed
+        kfree((void *)mem);
+        return 0;
+      }
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n",
+             p->pid, va_page, p->page_sequence);
+      p->page_sequence++;
+      
+      return mem;
+    }
+  }
+  // Check if address is within or near the stack region
+  // Stack grows downward from stack_bottom upward
+  uint64 sp = p->trapframe->sp;
+  uint64 stack_top = p->stack_bottom + USERSTACK * PGSIZE;
+  
+  // Allow access to already-allocated stack pages or one page below sp for growth
+  if(va_page >= p->stack_bottom - PGSIZE && va_page < stack_top && va_page <= sp) {
+    // This is a stack growth page - allocate zero-filled
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=stack\n",
+           p->pid, va_page, write_access ? "write" : "read");
+    
+    mem = (uint64) kalloc_with_replacement();
+    if(mem == 0) {
+      if(kill_on_invalid) {
+        printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", 
+               p->pid, va_page, write_access ? "write" : "read");
+        setkilled(p);
+      }
+      return 0;
+    }
+    memset((void *)mem, 0, PGSIZE);
+    
+    printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va_page);
+    
+    if(mappages(pagetable, va_page, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+      kfree((void *)mem);
+      return 0;
+    }
+    
+    // Update stack bottom if we're growing downward
+    if(va_page < p->stack_bottom)
+      p->stack_bottom = va_page;
+    
+    // Track in resident set
+    if(add_resident_page(p, va_page, p->page_sequence) < 0) {
+        // Failed to add to resident set - process is being killed
+        kfree((void *)mem);
+        return 0;
+    }
+    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n",
+           p->pid, va_page, p->page_sequence);
+    p->page_sequence++;
+    
+    return mem;
+  }
+  
+  // Invalid address - terminate process
+  /*printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=invalid\n",
+         p->pid, va_page, write_access ? "write" : "read");*/
+  if(kill_on_invalid) {
+    printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n",
+           p->pid, va_page, write_access ? "write" : "read");
+    setkilled(p);
+  }
+  return 0;
 }
 
 int
@@ -482,5 +727,352 @@ ismapped(pagetable_t pagetable, uint64 va)
   if (*pte & PTE_V){
     return 1;
   }
+  return 0;
+}
+
+// Add a page to the resident set
+int
+add_resident_page(struct proc *p, uint64 va, int seq)
+{
+  int i;
+  // Find an empty slot
+  for(i = 0; i < MAXRESIDENT; i++) {
+    if(!p->resident[i].valid) {
+      p->resident[i].va = va;
+      p->resident[i].seq = seq;
+      p->resident[i].valid = 1;
+      p->num_resident++;
+      return 0;
+    }
+  }
+  
+  // Resident set is full - need to evict a page using FIFO
+  uint64 victim_va = find_victim_page(p, 0);
+  if(victim_va == 0) {
+    panic("add_resident_page: resident set full but no victim found");
+  }
+  
+  printf("[pid %d] REPLACE va=0x%lx with va=0x%lx\n", p->pid, victim_va, va);
+  
+  // Evict the victim page
+  if(evict_page(p, victim_va) < 0) {
+    // Eviction failed (likely swap full) - process is killed, don't proceed
+    return -1;
+  }
+  
+  // Now add the new page (there should be a free slot)
+  for(i = 0; i < MAXRESIDENT; i++) {
+    if(!p->resident[i].valid) {
+      p->resident[i].va = va;
+      p->resident[i].seq = seq;
+      p->resident[i].valid = 1;
+      p->num_resident++;
+      return 0;
+    }
+  }
+  
+  panic("add_resident_page: no free slot after eviction");
+}
+
+// Remove a page from the resident set
+void
+remove_resident_page(struct proc *p, uint64 va)
+{
+  int i;
+  for(i = 0; i < MAXRESIDENT; i++) {
+    if(p->resident[i].valid && p->resident[i].va == va) {
+      p->resident[i].valid = 0;
+      p->num_resident--;
+      return;
+    }
+  }
+}
+
+// Find the oldest (smallest seq number) resident page for FIFO replacement
+uint64
+find_victim_page(struct proc *p, int *victim_seq)
+{
+  int i;
+  int min_seq = -1;
+  uint64 victim_va = 0;
+  
+  for(i = 0; i < MAXRESIDENT; i++) {
+    if(p->resident[i].valid) {
+      if(min_seq == -1 || p->resident[i].seq < min_seq) {
+        min_seq = p->resident[i].seq;
+        victim_va = p->resident[i].va;
+      }
+    }
+  }
+  
+  if(victim_seq)
+    *victim_seq = min_seq;
+  
+  return victim_va;
+}
+
+// Evict a page from memory
+int
+evict_page(struct proc *p, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  int i, has_backing = 0;
+  
+  pte = walk(p->pagetable, va, 0);
+  if(pte == 0 || !(*pte & PTE_V)) {
+    return -1;  // Page not mapped
+  }
+  
+  pa = PTE2PA(*pte);
+  
+  // Check if page is dirty (written to)
+  int dirty = (*pte & PTE_D);
+  
+  // Check if page has a backing copy in executable
+  for(i = 0; i < p->num_segments; i++) {
+    uint64 seg_start = p->segments[i].vaddr;
+    uint64 seg_end = seg_start + p->segments[i].memsz;
+    
+    if(va >= seg_start && va < seg_end) {
+      // Check if within file-backed region
+      uint64 offset_in_seg = va - seg_start;
+      if(offset_in_seg < p->segments[i].filesz) {
+        has_backing = 1;
+        break;
+      }
+    }
+  }
+  
+  // Determine if we need to swap out
+  if(dirty || !has_backing) {
+    // Page is dirty or has no backing - must swap out
+    printf("[pid %d] EVICT  va=0x%lx state=dirty\n", p->pid, va);
+    if(swap_out_page(p, va, pa) < 0) {
+      // Swap failed - process will be terminated
+      return -1;
+    }
+  } else {
+    // Clean page with backing - can discard
+    printf("[pid %d] EVICT  va=0x%lx state=clean\n", p->pid, va);
+    printf("[pid %d] DISCARD va=0x%lx\n", p->pid, va);
+  }
+  
+  // Free the physical page
+  kfree((void*)pa);
+  
+  // Clear the PTE but keep the page table structure
+  *pte = 0;
+  
+  // Remove from resident set
+  remove_resident_page(p, va);
+  
+  return 0;
+}
+
+// Allocate memory with page replacement if necessary
+void*
+kalloc_with_replacement(void)
+{
+  void *mem;
+  struct proc *p = myproc();
+  
+  // Try normal allocation first
+  mem = kalloc();
+  if(mem != 0) {
+    return mem;
+  }
+  
+  // Memory is full - need to do page replacement
+  printf("[pid %d] MEMFULL\n", p->pid);
+  
+  // Check if process has any resident pages to evict
+  if(p->num_resident == 0) {
+    return 0;
+  }
+  
+  // Find victim page using FIFO
+  int victim_seq;
+  uint64 victim_va = find_victim_page(p, &victim_seq);
+  
+  if(victim_va == 0) {
+    return 0;
+  }
+  
+  printf("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim_va, victim_seq);
+  
+  // Evict the victim page
+  if(evict_page(p, victim_va) < 0) {
+    return 0;
+  }
+  
+  // Try allocation again
+  mem = kalloc();
+  if(mem == 0) {
+    // Still failed - might need to evict more pages
+    return 0;
+  }
+  
+  return mem;
+}
+
+// Create swap file for process
+int
+create_swap_file(struct proc *p)
+{
+  char swap_name[32];
+  struct inode *ip;
+  
+  // Generate unique swap file name using PID
+  swap_name[0] = '/';
+  swap_name[1] = 'p';
+  swap_name[2] = 'g';
+  swap_name[3] = 's';
+  swap_name[4] = 'w';
+  swap_name[5] = 'p';
+  // Convert PID to string (5 digits, zero-padded)
+  int pid_val = p->pid;
+  for(int i = 10; i >= 6; i--) {
+    swap_name[i] = '0' + (pid_val % 10);
+    pid_val /= 10;
+  }
+  swap_name[11] = 0;
+  
+  begin_op();
+  // Create the swap file
+  ip = create(swap_name, T_FILE, 0, 0);
+  if(ip == 0) {
+    end_op();
+    return -1;
+  }
+  
+  // Allocate a file structure
+  struct file *f = filealloc();
+  if(f == 0) {
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  
+  f->type = FD_INODE;
+  f->off = 0;
+  f->ip = ip;
+  f->readable = 1;
+  f->writable = 1;
+  iunlock(ip);
+  end_op();
+  
+  p->swap_file = f;
+  safestrcpy(p->swap_path, swap_name, sizeof(p->swap_path));
+  
+  return 0;
+}
+
+// Find a free swap slot
+int
+find_free_swap_slot(struct proc *p)
+{
+  // Maximum number of pages that can fit in a swap file
+  // MAXFILE blocks * BSIZE bytes/block / PGSIZE bytes/page
+  // = (NDIRECT + NINDIRECT) * BSIZE / PGSIZE
+  // = (12 + 256) * 1024 / 4096 = 268 * 1024 / 4096 = 67
+  int max_swap_pages = ((NDIRECT + NINDIRECT) * BSIZE) / PGSIZE;
+  
+  for(int i = 0; i < MAXSWAP && i < max_swap_pages; i++) {
+    if(!p->swap_slots[i].used) {
+      return i;
+    }
+  }
+  return -1;  // No free slots
+}
+
+// Write a page to swap
+int
+swap_out_page(struct proc *p, uint64 va, uint64 pa)
+{
+  int slot = find_free_swap_slot(p);
+  
+  if(slot < 0) {
+    printf("[pid %d] SWAPFULL\n", p->pid);
+    printf("[pid %d] KILL swap-exhausted\n", p->pid);
+    setkilled(p);
+    return -1;
+  }
+  
+  // Ensure swap file exists
+  if(p->swap_file == 0) {
+    if(create_swap_file(p) < 0) {
+      printf("[pid %d] KILL swap-file-creation-failed\n", p->pid);
+      setkilled(p);
+      return -1;
+    }
+  }
+  
+  // Write page to swap file at the slot offset
+  uint64 offset = slot * PGSIZE;
+  
+  begin_op();
+  ilock(p->swap_file->ip);
+  int n = writei(p->swap_file->ip, 0, pa, offset, PGSIZE);
+  if(n != PGSIZE) {
+    printf("[pid %d] SWAPOUT FAILED va=0x%lx slot=%d wrote=%d expected=%d\n", p->pid, va, slot, n, PGSIZE);
+    printf("[pid %d] SWAPFULL\n", p->pid);
+    printf("[pid %d] KILL swap-exhausted\n", p->pid);
+    iunlock(p->swap_file->ip);
+    end_op();
+    setkilled(p);
+    return -1;
+  }
+  iunlock(p->swap_file->ip);
+  end_op();
+  
+  // Mark slot as used
+  p->swap_slots[slot].used = 1;
+  p->swap_slots[slot].va = va;
+  p->num_swap_used++;
+  
+  printf("[pid %d] SWAPOUT va=0x%lx slot=%d\n", p->pid, va, slot);
+  
+  return slot;
+}
+
+// Read a page from swap
+int
+swap_in_page(struct proc *p, uint64 va, uint64 pa)
+{
+  int slot = -1;
+  
+  // Find the swap slot for this VA
+  for(int i = 0; i < MAXSWAP; i++) {
+    if(p->swap_slots[i].used && p->swap_slots[i].va == va) {
+      slot = i;
+      break;
+    }
+  }
+  
+  if(slot < 0) {
+    return -1;  // Page not in swap
+  }
+  
+  // Read page from swap file
+  uint64 offset = slot * PGSIZE;
+  
+  begin_op();
+  ilock(p->swap_file->ip);
+  if(readi(p->swap_file->ip, 0, pa, offset, PGSIZE) != PGSIZE) {
+    iunlock(p->swap_file->ip);
+    end_op();
+    return -1;
+  }
+  iunlock(p->swap_file->ip);
+  end_op();
+  
+  // Free the swap slot
+  p->swap_slots[slot].used = 0;
+  p->swap_slots[slot].va = 0;
+  p->num_swap_used--;
+  
+  printf("[SWAPIN] pid=%d va=0x%lx slot=%d\n", p->pid, va, slot);
+  
   return 0;
 }

@@ -7,8 +7,6 @@
 #include "defs.h"
 #include "elf.h"
 
-static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
-
 // map ELF permissions to PTE permission bits.
 int flags2perm(int flags)
 {
@@ -55,7 +53,9 @@ kexec(char *path, char **argv)
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
-  // Load program into memory.
+  // DEMAND PAGING: Don't load program into memory, just record segment info.
+  // and allocate page table entries without physical pages.
+  p->num_segments = 0;
   for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
     if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
       goto bad;
@@ -67,19 +67,40 @@ kexec(char *path, char **argv)
       goto bad;
     if(ph.vaddr % PGSIZE != 0)
       goto bad;
-    uint64 sz1;
-    if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, flags2perm(ph.flags))) == 0)
+    
+    // Record segment information for demand loading
+    if(p->num_segments >= MAXSEGS)
       goto bad;
-    sz = sz1;
-    if(loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
-      goto bad;
+    p->segments[p->num_segments].vaddr = ph.vaddr;
+    p->segments[p->num_segments].memsz = ph.memsz;
+    p->segments[p->num_segments].filesz = ph.filesz;
+    p->segments[p->num_segments].offset = ph.off;
+    p->segments[p->num_segments].flags = ph.flags;
+    p->num_segments++;
+    
+    // Update sz to track the end of the segments
+    if(ph.vaddr + ph.memsz > sz)
+      sz = ph.vaddr + ph.memsz;
   }
+  
+  // Keep the inode open for demand loading
+  p->exec_inode = idup(ip);
   iunlockput(ip);
   end_op();
   ip = 0;
 
   p = myproc();
   uint64 oldsz = p->sz;
+
+  // Record code end and heap start for demand paging
+  p->code_end = PGROUNDUP(sz);
+  p->heap_start = p->code_end;
+  
+  // Create swap file for this process
+  if(create_swap_file(p) < 0) {
+    printf("[ERROR] pid=%d Failed to create swap file\n", p->pid);
+    goto bad;
+  }
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -92,6 +113,25 @@ kexec(char *path, char **argv)
   uvmclear(pagetable, sz-(USERSTACK+1)*PGSIZE);
   sp = sz;
   stackbase = sp - USERSTACK*PGSIZE;
+  
+  // Record stack bottom for demand paging
+  p->stack_bottom = stackbase;
+  
+  // Log initialization
+  uint64 text_start = 0, text_end = 0, data_start = 0, data_end = 0;
+  for(i = 0; i < p->num_segments; i++) {
+    if(p->segments[i].flags & ELF_PROG_FLAG_EXEC) {
+      // Text segment
+      if(text_start == 0) text_start = p->segments[i].vaddr;
+      text_end = p->segments[i].vaddr + p->segments[i].memsz;
+    } else if(p->segments[i].flags & ELF_PROG_FLAG_WRITE) {
+      // Data segment
+      if(data_start == 0) data_start = p->segments[i].vaddr;
+      data_end = p->segments[i].vaddr + p->segments[i].memsz;
+    }
+  }
+  printf("[pid %d] INIT-LAZYMAP text=[0x%lx,0x%lx) data=[0x%lx,0x%lx) heap_start=0x%lx stack_top=0x%lx\n",
+         p->pid, text_start, text_end, data_start, data_end, p->heap_start, sp);
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -145,29 +185,4 @@ kexec(char *path, char **argv)
     end_op();
   }
   return -1;
-}
-
-// Load an ELF program segment into pagetable at virtual address va.
-// va must be page-aligned
-// and the pages from va to va+sz must already be mapped.
-// Returns 0 on success, -1 on failure.
-static int
-loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz)
-{
-  uint i, n;
-  uint64 pa;
-
-  for(i = 0; i < sz; i += PGSIZE){
-    pa = walkaddr(pagetable, va + i);
-    if(pa == 0)
-      panic("loadseg: address should exist");
-    if(sz - i < PGSIZE)
-      n = sz - i;
-    else
-      n = PGSIZE;
-    if(readi(ip, 0, (uint64)pa, offset+i, n) != n)
-      return -1;
-  }
-  
-  return 0;
 }

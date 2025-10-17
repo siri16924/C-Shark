@@ -140,6 +140,26 @@ found:
     return 0;
   }
 
+  // Initialize demand paging fields
+  p->exec_inode = 0;
+  p->num_segments = 0;
+  p->code_end = 0;
+  p->heap_start = 0;
+  p->stack_bottom = 0;
+  p->page_sequence = 0;
+  p->num_resident = 0;
+  for(int j = 0; j < MAXRESIDENT; j++) {
+    p->resident[j].valid = 0;
+  }
+  
+  // Initialize swap fields
+  p->swap_file = 0;
+  p->num_swap_used = 0;
+  for(int j = 0; j < MAXSWAP; j++) {
+    p->swap_slots[j].used = 0;
+  }
+  p->swap_path[0] = 0;
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -161,6 +181,19 @@ freeproc(struct proc *p)
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  
+  // Release executable inode if held (may be cleared by caller)
+  if(p->exec_inode) {
+    iput(p->exec_inode);
+    p->exec_inode = 0;
+  }
+  
+  // Close swap file if held (may be cleared by caller)
+  if(p->swap_file) {
+    fileclose(p->swap_file);
+    p->swap_file = 0;
+  }
+  
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -272,6 +305,18 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+
+  // Copy demand paging state from parent to child
+  if(p->exec_inode)
+    np->exec_inode = idup(p->exec_inode);
+  np->num_segments = p->num_segments;
+  for(i = 0; i < p->num_segments; i++) {
+    np->segments[i] = p->segments[i];
+  }
+  np->code_end = p->code_end;
+  np->heap_start = p->heap_start;
+  np->stack_bottom = p->stack_bottom;
+  np->page_sequence = 0;  // Reset for child
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -391,9 +436,45 @@ kwait(uint64 addr)
             release(&wait_lock);
             return -1;
           }
+          
+          // Save swap info and file handles before freeing process
+          char swap_path_copy[32];
+          int has_swap = 0;
+          struct file *swap_file_ptr = 0;
+          struct inode *exec_inode_ptr = 0;
+          int swap_slots = pp->num_swap_used;
+          int saved_pid = pp->pid;
+          
+          if(pp->swap_file && pp->swap_path[0] != 0) {
+            safestrcpy(swap_path_copy, pp->swap_path, sizeof(swap_path_copy));
+            swap_file_ptr = pp->swap_file;
+            pp->swap_file = 0;  // Clear pointer so freeproc doesn't close it
+            has_swap = 1;
+          }
+          
+          if(pp->exec_inode) {
+            exec_inode_ptr = pp->exec_inode;
+            pp->exec_inode = 0;  // Clear pointer so freeproc doesn't release it
+          }
+          
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
+          
+          // Close files and delete swap file after releasing all locks
+          if(swap_file_ptr) {
+            printf("[SWAPCLEANUP] pid=%d slots_freed=%d\n", saved_pid, swap_slots);
+            fileclose(swap_file_ptr);
+          }
+          
+          if(exec_inode_ptr) {
+            iput(exec_inode_ptr);
+          }
+          
+          if(has_swap) {
+            kunlink(swap_path_copy);
+          }
+          
           return pid;
         }
         release(&pp->lock);

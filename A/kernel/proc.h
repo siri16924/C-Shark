@@ -81,6 +81,32 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// Structure to track ELF program segments for demand loading
+struct progseg {
+  uint64 vaddr;    // Virtual address of segment
+  uint64 memsz;    // Size in memory
+  uint64 filesz;   // Size in file
+  uint64 offset;   // Offset in file
+  int flags;       // Permissions
+};
+
+#define MAXSEGS 8   // Maximum number of program segments
+#define MAXRESIDENT 32  // Maximum resident pages per process
+#define MAXSWAP 1024    // Maximum swap slots per process (4MB)
+
+// Structure to track resident pages for FIFO replacement
+struct resident_page {
+  uint64 va;        // Virtual address of the page
+  int seq;          // FIFO sequence number
+  int valid;        // Is this entry valid?
+};
+
+// Structure to track swap slots
+struct swap_slot {
+  uint64 va;        // Virtual address of page in this slot
+  int used;         // Is this slot in use?
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -104,4 +130,21 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  
+  // Demand paging support
+  struct inode *exec_inode;    // Inode of executable (for demand loading)
+  struct progseg segments[MAXSEGS]; // Program segments
+  int num_segments;            // Number of segments
+  uint64 code_end;             // End of code/data segment
+  uint64 heap_start;           // Start of heap
+  uint64 stack_bottom;         // Bottom of stack
+  int page_sequence;           // FIFO sequence number for resident pages
+  struct resident_page resident[MAXRESIDENT]; // Resident page tracking for FIFO
+  int num_resident;            // Number of resident pages
+  
+  // Swap support
+  struct file *swap_file;      // Process swap file
+  struct swap_slot swap_slots[MAXSWAP]; // Swap slot tracking
+  int num_swap_used;           // Number of used swap slots
+  char swap_path[32];          // Path to swap file
 };

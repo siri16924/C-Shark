@@ -34,6 +34,10 @@ int             fileread(struct file*, uint64, int n);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
+// sysfile.c
+struct inode*   create(char*, short, short, short);
+int             kunlink(char*);
+
 // fs.c
 void            fsinit(int);
 int             dirlink(struct inode*, char*, uint);
@@ -168,7 +172,16 @@ int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
-uint64          vmfault(pagetable_t, uint64, int);
+uint64          vmfault(pagetable_t, uint64, int, int);
+int             add_resident_page(struct proc *, uint64, int);
+void            remove_resident_page(struct proc *, uint64);
+uint64          find_victim_page(struct proc *, int *);
+int             evict_page(struct proc *, uint64);
+void*           kalloc_with_replacement(void);
+int             create_swap_file(struct proc *);
+int             find_free_swap_slot(struct proc *);
+int             swap_out_page(struct proc *, uint64, uint64);
+int             swap_in_page(struct proc *, uint64, uint64);
 
 // plic.c
 void            plicinit(void);

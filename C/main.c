@@ -22,6 +22,7 @@ typedef struct {
     int seated;
 } SofaEntry;
 
+
 // Global state
 int customers_in_bakery = 0;
 SofaEntry sofa_queue[MAX_CUSTOMERS];

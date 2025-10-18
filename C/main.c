@@ -31,6 +31,28 @@ int standing_queue[MAX_CUSTOMERS];
 int standing_front = 0, standing_rear = 0;
 int seated_count = 0;
 
+// Customer ID mapping
+int customer_id_map[MAX_CUSTOMERS];  // Maps customer ID to index
+int customer_id_reverse[MAX_CUSTOMERS];  // Maps index to customer ID
+int next_customer_index = 0;
+pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+int get_customer_index(int customer_id) {
+    pthread_mutex_lock(&mapping_mutex);
+    // Check if already mapped
+    for (int i = 0; i < next_customer_index; i++) {
+        if (customer_id_reverse[i] == customer_id) {
+            pthread_mutex_unlock(&mapping_mutex);
+            return i;
+        }
+    }
+    // Create new mapping
+    int idx = next_customer_index++;
+    customer_id_reverse[idx] = customer_id;
+    pthread_mutex_unlock(&mapping_mutex);
+    return idx;
+}
+
 // Customer states
 int customer_needs_baking[MAX_CUSTOMERS];
 int customer_baking_started[MAX_CUSTOMERS];
@@ -92,6 +114,9 @@ void* customer_thread(void* arg) {
     int customer_id = info->customer_id;
     int arrival_time = info->arrival_time;
     free(info);
+    
+    // Get a unique index for this customer
+    int idx = get_customer_index(customer_id);
     
     pthread_mutex_lock(&active_mutex);
     active_customers++;
@@ -164,15 +189,15 @@ void* customer_thread(void* arg) {
     wait_until_time(request_time + 1);
     
     pthread_mutex_lock(&baking_mutex);
-    customer_needs_baking[customer_id] = 1;
-    customer_baking_started[customer_id] = 0;
-    customer_baking_done[customer_id] = 0;
+    customer_needs_baking[idx] = 1;
+    customer_baking_started[idx] = 0;
+    customer_baking_done[idx] = 0;
     pthread_mutex_unlock(&baking_mutex);
     
     // Wait for chef to start baking
     while (1) {
         pthread_mutex_lock(&baking_mutex);
-        int started = customer_baking_started[customer_id];
+        int started = customer_baking_started[idx];
         pthread_mutex_unlock(&baking_mutex);
         if (started) break;
         usleep(1000);
@@ -181,7 +206,7 @@ void* customer_thread(void* arg) {
     // Wait for baking to complete
     while (1) {
         pthread_mutex_lock(&baking_mutex);
-        int done = customer_baking_done[customer_id];
+        int done = customer_baking_done[idx];
         pthread_mutex_unlock(&baking_mutex);
         if (done) break;
         usleep(1000);
@@ -195,15 +220,15 @@ void* customer_thread(void* arg) {
     wait_until_time(pay_time + 1);
     
     pthread_mutex_lock(&cash_mutex);
-    customer_paid[customer_id] = 1;
-    customer_payment_done[customer_id] = 0;
-    customer_payment_started[customer_id] = 0;
+    customer_paid[idx] = 1;
+    customer_payment_done[idx] = 0;
+    customer_payment_started[idx] = 0;
     pthread_mutex_unlock(&cash_mutex);
     
     // Wait for payment to be accepted
     int payment_start_time = 0;
     while (payment_start_time == 0) {
-        payment_start_time = customer_payment_started[customer_id];
+        payment_start_time = customer_payment_started[idx];
         if (payment_start_time == 0) {
             usleep(1000);
         }
@@ -216,7 +241,7 @@ void* customer_thread(void* arg) {
     int leave_time = get_time();
     print_event(leave_time, "Customer", customer_id, "leaves");
     
-    // Free sofa seat
+    // Free sofa seat first
     pthread_mutex_lock(&sofa_mutex);
     // Remove from sofa queue
     for (int i = sofa_front; i < sofa_rear; i++) {
@@ -226,18 +251,25 @@ void* customer_thread(void* arg) {
             break;
         }
     }
-    
-    // Move standing customer to sofa
-    if (standing_front < standing_rear && seated_count < SOFA_CAPACITY) {
-        int next_cust = standing_queue[standing_front++];
-        seated_count++;
-        sofa_queue[sofa_rear].customer_id = next_cust;
-        sofa_queue[sofa_rear].seated = 1;
-        sofa_rear++;
-        int t = get_time();
-        print_event(t, "Customer", next_cust, "sits");
-    }
+    int has_standing = (standing_front < standing_rear && seated_count < SOFA_CAPACITY);
     pthread_mutex_unlock(&sofa_mutex);
+    
+    // If there's a standing customer, wait 1 second before they sit
+    if (has_standing) {
+        wait_until_time(leave_time + 1);
+        
+        pthread_mutex_lock(&sofa_mutex);
+        if (standing_front < standing_rear && seated_count < SOFA_CAPACITY) {
+            int next_cust = standing_queue[standing_front++];
+            seated_count++;
+            sofa_queue[sofa_rear].customer_id = next_cust;
+            sofa_queue[sofa_rear].seated = 1;
+            sofa_rear++;
+            int t = get_time();
+            print_event(t, "Customer", next_cust, "sits");
+        }
+        pthread_mutex_unlock(&sofa_mutex);
+    }
     
     pthread_mutex_lock(&bakery_mutex);
     customers_in_bakery--;
@@ -257,14 +289,14 @@ void* chef_thread(void* arg) {
     while (simulation_running) {
         // Priority 1: Accept payments - need to acquire cash register
         int found_payment = 0;
-        int payment_customer = -1;
+        int payment_customer_idx = -1;
         
         // Try to lock cash register
         if (pthread_mutex_trylock(&cash_mutex) == 0) {
             // Cash register is free, find a customer who has paid
             for (int i = 0; i < MAX_CUSTOMERS; i++) {
                 if (customer_paid[i] && !customer_being_paid[i] && !customer_payment_done[i]) {
-                    payment_customer = i;
+                    payment_customer_idx = i;
                     customer_being_paid[i] = 1;
                     customer_paid[i] = 0; // Clear the flag
                     found_payment = 1;
@@ -275,16 +307,17 @@ void* chef_thread(void* arg) {
             if (found_payment) {
                 // Keep cash register locked during entire payment process
                 int start_time = get_time();
-                print_event_with_customer(start_time, "Chef", chef_id, "accepts payment for Customer", payment_customer);
+                int payment_customer_id = customer_id_reverse[payment_customer_idx];
+                print_event_with_customer(start_time, "Chef", chef_id, "accepts payment for Customer", payment_customer_id);
                 
                 // Mark when payment was accepted
-                customer_payment_started[payment_customer] = start_time;
+                customer_payment_started[payment_customer_idx] = start_time;
                 
                 // Payment takes 2 seconds - cash register remains locked
                 wait_until_time(start_time + 2);
                 
-                customer_payment_done[payment_customer] = 1;
-                customer_being_paid[payment_customer] = 0;
+                customer_payment_done[payment_customer_idx] = 1;
+                customer_being_paid[payment_customer_idx] = 0;
                 pthread_mutex_unlock(&cash_mutex);
                 continue;
             }
@@ -295,12 +328,12 @@ void* chef_thread(void* arg) {
         
         // Priority 2: Bake cakes
         int found_baking = 0;
-        int baking_customer = -1;
+        int baking_customer_idx = -1;
         
         pthread_mutex_lock(&baking_mutex);
         for (int i = 0; i < MAX_CUSTOMERS; i++) {
             if (customer_needs_baking[i] && !customer_baking_started[i] && !customer_baking_done[i] && assigned_chef[i] == 0) {
-                baking_customer = i;
+                baking_customer_idx = i;
                 assigned_chef[i] = chef_id;
                 customer_baking_started[i] = 1;
                 found_baking = 1;
@@ -313,13 +346,14 @@ void* chef_thread(void* arg) {
             sem_wait(&oven_sem);
             
             int start_time = get_time();
-            print_event_with_customer(start_time, "Chef", chef_id, "bakes for Customer", baking_customer);
+            int baking_customer_id = customer_id_reverse[baking_customer_idx];
+            print_event_with_customer(start_time, "Chef", chef_id, "bakes for Customer", baking_customer_id);
             
             // Baking takes 2 seconds
             wait_until_time(start_time + 2);
             
             pthread_mutex_lock(&baking_mutex);
-            customer_baking_done[baking_customer] = 1;
+            customer_baking_done[baking_customer_idx] = 1;
             pthread_mutex_unlock(&baking_mutex);
             
             sem_post(&oven_sem);
@@ -368,7 +402,12 @@ int main() {
         }
     }
     
-    // Advance simulation time and check for completion
+    int max_arrival_time = 0;
+    for (int i = 0; i < customer_count; i++) {
+        // We can't easily get arrival time here, so just use a safe large value
+        max_arrival_time = 1000;
+    }
+    
     while (1) {
         usleep(100000); // 0.1 second
         pthread_mutex_lock(&time_mutex);
@@ -380,9 +419,10 @@ int main() {
         int active = active_customers;
         pthread_mutex_unlock(&active_mutex);
         
-        if (active == 0 && customer_count > 0) {
-            // Wait 2 more seconds to ensure everything is printed
-            for (int i = 0; i < 20; i++) {
+        // Wait until all customers have arrived and finished
+        if (active == 0 && customer_count > 0 && simulation_time > 50) {
+            // Wait a bit more to ensure everything is printed
+            for (int i = 0; i < 5; i++) {
                 usleep(100000);
                 pthread_mutex_lock(&time_mutex);
                 simulation_time++;
@@ -391,8 +431,8 @@ int main() {
             break;
         }
         
-        // Safety timeout after 1000 time units
-        if (simulation_time > 1000) {
+        // Safety timeout
+        if (simulation_time > max_arrival_time + 500) {
             break;
         }
     }
